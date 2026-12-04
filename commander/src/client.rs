@@ -1,4 +1,5 @@
 use anyhow::Result;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message as WsMessage};
 use futures_util::{StreamExt, SinkExt};
 use tracing::{info, warn, error, debug};
@@ -23,7 +24,12 @@ impl Commander {
     pub async fn run(&self) -> Result<()> {
         info!("Connecting to session server at {}", self.server_url);
         
-        let (ws_stream, _) = connect_async(&self.server_url).await?;
+        // The server requires a JWT in the upgrade request (RHID-1).
+        let mut request = self.server_url.as_str().into_client_request()?;
+        if let Ok(token) = std::env::var("REMOTE_HID_TOKEN") {
+            request.headers_mut().insert("Authorization", format!("Bearer {}", token).parse()?);
+        }
+        let (ws_stream, _) = connect_async(request).await?;
         let (mut ws_sender, mut ws_receiver) = ws_stream.split();
         
         // Send initial join session message

@@ -169,7 +169,7 @@ port = 8080
 max_connections = 1000
 
 [auth]
-jwt_secret = "your-secret-key"
+jwt_secret = "<long random secret; the server refuses the placeholder default>"
 token_expiry_hours = 24
 
 [session]

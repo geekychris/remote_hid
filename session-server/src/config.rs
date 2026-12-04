@@ -32,6 +32,10 @@ pub struct SessionConfig {
     pub cleanup_interval_secs: u64,
 }
 
+/// Placeholder secret shipped in `Config::default()`. The server refuses to
+/// start with it (RHID-1); operators must configure their own secret.
+pub const DEFAULT_JWT_SECRET: &str = "your-secret-key-change-this-in-production";
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -42,7 +46,7 @@ impl Default for Config {
                 heartbeat_interval_secs: 30,
             },
             auth: AuthConfig {
-                jwt_secret: "your-secret-key-change-this-in-production".to_string(),
+                jwt_secret: DEFAULT_JWT_SECRET.to_string(),
                 token_expiry_hours: 24,
                 max_failed_attempts: 3,
                 lockout_duration_mins: 15,
@@ -57,6 +61,18 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Reject configurations that would leave the server unauthenticated.
+    pub fn validate(&self) -> Result<()> {
+        let secret = self.auth.jwt_secret.trim();
+        if secret.is_empty() || secret == DEFAULT_JWT_SECRET {
+            anyhow::bail!(
+                "refusing to start: auth.jwt_secret is empty or the default placeholder; \
+                 set a strong secret in the config file or via REMOTE_HID_JWT_SECRET"
+            );
+        }
+        Ok(())
+    }
+
     pub fn load(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)?;
         let config: Config = toml::from_str(&content)?;
