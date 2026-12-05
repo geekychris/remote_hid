@@ -1,6 +1,13 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{net::{TcpListener, TcpStream}, sync::{Mutex, RwLock}};
-use tokio_tungstenite::{accept_async, tungstenite::protocol::Message as WsMessage};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::{
+        handshake::server::{Request, Response},
+        protocol::Message as WsMessage,
+    },
+};
+use remote_hid_shared::AuthManager;
 use futures_util::{StreamExt, SinkExt};
 use tracing::{info, warn, error, debug};
 use uuid::Uuid;
@@ -12,6 +19,7 @@ use crate::config::Config;
 #[derive(Clone)]
 pub struct SessionServer {
     config: Config,
+    auth: Arc<AuthManager>,
     state: Arc<ServerState>,
 }
 
@@ -33,8 +41,11 @@ struct ClientConnection {
 
 impl SessionServer {
     pub async fn new(config: Config) -> anyhow::Result<Self> {
+        config.validate()?;
+        let auth = Arc::new(AuthManager::new(&config.auth.jwt_secret, config.auth.token_expiry_hours));
         Ok(Self {
             config,
+            auth,
             state: Arc::new(ServerState::default()),
         })
     }
@@ -56,12 +67,32 @@ impl SessionServer {
     }
 
     async fn handle_connection(&self, stream: TcpStream, peer: SocketAddr) -> anyhow::Result<()> {
-        let ws_stream = accept_async(stream).await?;
+        // The JWT travels in the upgrade request's `Authorization: Bearer` header.
+        let mut bearer: Option<String> = None;
+        let ws_stream = accept_hdr_async(stream, |req: &Request, resp: Response| {
+            bearer = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(|t| t.trim().to_string());
+            Ok(resp)
+        })
+        .await?;
         info!("New WebSocket connection from {}", peer);
         let tx = Arc::new(Mutex::new(ws_stream));
-        
-        // Simple handshake: expect an auth request first
-        // Note: For brevity, this example omits JWT validation; add per DESIGN.md
+
+        // Validate signature and expiry before reading anything else.
+        let claims = match bearer.as_deref().map(|t| self.auth.validate_token(t)) {
+            Some(Ok(claims)) => claims,
+            other => {
+                warn!("Refusing {}: {}", peer, if other.is_some() { "invalid JWT" } else { "missing JWT" });
+                let mut guard = tx.lock().await;
+                let _ = guard.close(None).await;
+                return Ok(());
+            }
+        };
+
         // Read first message for identification
         let mut guard = tx.lock().await;
         let msg = match guard.next().await {
@@ -74,6 +105,18 @@ impl SessionServer {
         drop(guard);
 
         let parsed: Message = serde_json::from_str(&msg)?;
+        // The token's role must match the role being claimed.
+        let wanted_type = match &parsed.payload {
+            MessagePayload::SessionControl(SessionControlMessage::CreateSession { .. }) => Some("HidClient"),
+            MessagePayload::SessionControl(SessionControlMessage::JoinSession { .. }) => Some("Commander"),
+            _ => None,
+        };
+        if wanted_type.is_some() && wanted_type != Some(claims.client_type.as_str()) {
+            warn!("Refusing {}: token client_type {} does not match requested role", peer, claims.client_type);
+            let mut guard = tx.lock().await;
+            let _ = guard.close(None).await;
+            return Ok(());
+        }
         match (&parsed.message_type, &parsed.payload) {
             (MessageType::SessionControl, MessagePayload::SessionControl(SessionControlMessage::CreateSession { client_id, client_name })) => {
                 self.register_hid_client(client_id.clone(), tx.clone(), peer, client_name.clone()).await;

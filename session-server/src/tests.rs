@@ -422,3 +422,116 @@ mod message_handling_tests {
         }
     }
 }
+#[cfg(test)]
+mod auth_refusal_tests {
+    use crate::config::Config;
+    use crate::server::SessionServer;
+    use futures_util::{SinkExt, StreamExt};
+    use remote_hid_shared::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_tungstenite::{connect_async, tungstenite::protocol::Message as Ws};
+
+    fn text(m: &Message) -> Ws {
+        Ws::Text(serde_json::to_string(m).unwrap())
+    }
+
+    /// RHID-1: a handshake carrying no JWT must be refused, so an
+    /// unauthenticated peer cannot reach keystroke injection.
+    #[tokio::test]
+    async fn handshake_without_jwt_is_refused() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut config = Config::default();
+        config.server.port = port;
+        // A non-default secret, so only the missing JWT is at issue.
+        config.auth.jwt_secret = "a-strong-test-secret-0123456789abcdef".to_string();
+        let server = Arc::new(SessionServer::new(config).await.unwrap());
+        let s = server.clone();
+        tokio::spawn(async move { let _ = s.run().await; });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let url = format!("ws://127.0.0.1:{}", port);
+        // Commander handshake with no token at all
+        let (mut cmd, _) = connect_async(&url).await.unwrap();
+        let join = Message::session_control(None, SessionControlMessage::JoinSession {
+            target_client_id: "victim".into() });
+        cmd.send(text(&join)).await.unwrap();
+
+        // A refused handshake means the server closes the connection (or sends
+        // an error / Close frame) rather than silently accepting the peer.
+        let outcome = tokio::time::timeout(Duration::from_millis(1500), cmd.next()).await;
+        let refused = match outcome {
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Ws::Close(_)))) => true,
+            Ok(Some(Ok(Ws::Text(t)))) => t.to_lowercase().contains("error")
+                || t.to_lowercase().contains("auth") || t.to_lowercase().contains("denied"),
+            _ => false, // timed out: server accepted the unauthenticated peer
+        };
+        assert!(refused, "--- FAIL: handshake_without_jwt_is_refused: handshake without a JWT was accepted instead of refused");
+    }
+
+    async fn start(secret: &str) -> u16 {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut config = Config::default();
+        config.server.port = port;
+        config.auth.jwt_secret = secret.to_string();
+        let server = Arc::new(SessionServer::new(config).await.unwrap());
+        tokio::spawn(async move { let _ = server.run().await; });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        port
+    }
+
+    async fn join_with(port: u16, token: Option<String>) -> bool {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://127.0.0.1:{}", port).into_client_request().unwrap();
+        if let Some(t) = token {
+            req.headers_mut().insert("Authorization", format!("Bearer {}", t).parse().unwrap());
+        }
+        let (mut ws, _) = connect_async(req).await.unwrap();
+        let join = Message::session_control(None, SessionControlMessage::JoinSession {
+            target_client_id: "victim".into() });
+        let _ = ws.send(text(&join)).await;
+        // true == refused (closed/errored)
+        matches!(
+            tokio::time::timeout(Duration::from_millis(1000), ws.next()).await,
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Ws::Close(_))))
+        )
+    }
+
+    #[tokio::test]
+    async fn handshake_with_bad_or_expired_jwt_is_refused() {
+        let secret = "a-strong-test-secret-0123456789abcdef";
+        let port = start(secret).await;
+        let wrong = remote_hid_shared::AuthManager::new("another-secret-entirely-0123456789", 1)
+            .generate_token("u", "Commander", None).unwrap();
+        let expired = remote_hid_shared::AuthManager::new(secret, -1)
+            .generate_token("u", "Commander", None).unwrap();
+        assert!(join_with(port, Some("garbage".into())).await, "garbage token accepted");
+        assert!(join_with(port, Some(wrong)).await, "wrong-signature token accepted");
+        assert!(join_with(port, Some(expired)).await, "expired token accepted");
+    }
+
+    #[tokio::test]
+    async fn handshake_with_valid_jwt_is_accepted() {
+        let secret = "a-strong-test-secret-0123456789abcdef";
+        let port = start(secret).await;
+        let ok = remote_hid_shared::AuthManager::new(secret, 1)
+            .generate_token("u", "Commander", None).unwrap();
+        assert!(!join_with(port, Some(ok)).await, "valid token was refused");
+        let wrong_role = remote_hid_shared::AuthManager::new(secret, 1)
+            .generate_token("u", "HidClient", None).unwrap();
+        assert!(join_with(port, Some(wrong_role)).await, "HidClient token joined as commander");
+    }
+
+    /// RHID-1: the placeholder default secret must be refused at startup.
+    #[tokio::test]
+    async fn server_refuses_default_secret() {
+        let res = SessionServer::new(Config::default()).await;
+        assert!(res.is_err(), "--- FAIL: server_refuses_default_secret: server must refuse to start with the default jwt_secret");
+    }
+}

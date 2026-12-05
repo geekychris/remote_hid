@@ -57,6 +57,9 @@ async fn main() -> Result<()> {
     let mut config = config;
     config.server.host = args.host;
     config.server.port = args.port;
+    if let Ok(secret) = std::env::var("REMOTE_HID_JWT_SECRET") {
+        config.auth.jwt_secret = secret;
+    }
     
     info!("Server configuration: {:?}", config.server);
     
